@@ -1,5 +1,4 @@
 import asyncio
-import json
 import logging
 import sys
 from contextlib import asynccontextmanager
@@ -48,37 +47,25 @@ class CanvasVideoTrack(VideoStreamTrack):
 
     async def recv(self):
         """Generate next video frame with black canvas and frame number."""
-        # Only log first 10 frames to reduce spam
-        if self.frame_count < 10:
-            logger.info(f"[TRACK] recv() called - frame {self.frame_count}, track_id={id(self)}")
-        
-        # Calculate timing
         if self.last_frame_time is None:
             self.last_frame_time = asyncio.get_event_loop().time()
-            logger.info(f"[TRACK] Starting frame generation - track_id={id(self)}, width={self.width}, height={self.height}, fps={self.fps}")
         
         try:
-            # Create black canvas using OpenCV
             canvas = np.zeros((self.height, self.width, 3), dtype=np.uint8)
+            canvas.fill(50)
             
-            # Fill with a light gray background to make it more visible
-            canvas.fill(50)  # Dark gray background instead of pure black
-            
-            # Paint frame number at center - larger font for 400x400
             frame_text = f"Frame {self.frame_count}"
             font = cv2.FONT_HERSHEY_SIMPLEX
-            font_scale = 1.5  # Larger font for 400x400
+            font_scale = 1.5
             font_thickness = 3
-            text_color = (255, 255, 255)  # White (BGR format in OpenCV)
+            text_color = (255, 255, 255)
             
-            # Get text size to center it
             (text_width, text_height), baseline = cv2.getTextSize(
                 frame_text, font, font_scale, font_thickness
             )
             text_x = (self.width - text_width) // 2
             text_y = (self.height + text_height) // 2
             
-            # Draw text on canvas (OpenCV uses BGR)
             cv2.putText(
                 canvas,
                 frame_text,
@@ -90,55 +77,13 @@ class CanvasVideoTrack(VideoStreamTrack):
                 cv2.LINE_AA
             )
             
-            # Add colored rectangles and text to make it very visible
-            # Green rectangle at top-left
-            rect_color = (0, 255, 0)  # Green in BGR
-            cv2.rectangle(canvas, (10, 10), (150, 60), rect_color, 2)
-            cv2.putText(canvas, "WebRTC", (20, 40), font, 0.6, rect_color, 2, cv2.LINE_AA)
-            
-            # Blue rectangle at top-right
-            blue_color = (255, 0, 0)  # Blue in BGR
-            cv2.rectangle(canvas, (250, 10), (390, 60), blue_color, 2)
-            cv2.putText(canvas, "LIVE", (280, 40), font, 0.6, blue_color, 2, cv2.LINE_AA)
-            
-            # Red rectangle at bottom-left
-            red_color = (0, 0, 255)  # Red in BGR
-            cv2.rectangle(canvas, (10, 340), (150, 390), red_color, 2)
-            cv2.putText(canvas, "400x400", (20, 370), font, 0.5, red_color, 2, cv2.LINE_AA)
-            
-            # Yellow rectangle at bottom-right
-            yellow_color = (0, 255, 255)  # Yellow in BGR
-            cv2.rectangle(canvas, (250, 340), (390, 390), yellow_color, 2)
-            fps_text = f"{self.fps} FPS"
-            cv2.putText(canvas, fps_text, (260, 370), font, 0.5, yellow_color, 2, cv2.LINE_AA)
-            
-            # Draw a circle in the center
-            center_x, center_y = self.width // 2, self.height // 2
-            cv2.circle(canvas, (center_x, center_y), 30, (255, 255, 255), 2)
-            
-            # Draw grid lines to make it more visible
-            line_color = (100, 100, 100)  # Gray
-            # Horizontal line
-            cv2.line(canvas, (0, center_y), (self.width, center_y), line_color, 1)
-            # Vertical line
-            cv2.line(canvas, (center_x, 0), (center_x, self.height), line_color, 1)
-            
-            # Convert BGR to RGB (OpenCV uses BGR, but av.VideoFrame needs RGB)
             canvas_rgb = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB)
-            
-            # Create av.VideoFrame
             frame = av.VideoFrame.from_ndarray(canvas_rgb, format='rgb24')
             frame.pts = self.frame_count
-            # Set time_base using Fraction (av.Rational doesn't exist, use Fraction instead)
             frame.time_base = Fraction(1, self.fps)
             
             self.frame_count += 1
             
-            # Log every frame for first 10, then every 30 frames
-            if self.frame_count <= 10 or self.frame_count % 30 == 0:
-                logger.info(f"[TRACK] Generated frame {self.frame_count} - pts={frame.pts}, time_base={frame.time_base}, shape={canvas_rgb.shape}, track_id={id(self)}")
-            
-            # Control frame rate
             current_time = asyncio.get_event_loop().time()
             elapsed = current_time - self.last_frame_time
             if elapsed < self.frame_interval:
@@ -148,10 +93,7 @@ class CanvasVideoTrack(VideoStreamTrack):
             return frame
             
         except Exception as e:
-            logger.error(f"Error generating video frame: {e}")
-            import traceback
-            traceback.print_exc()
-            # Return a black frame on error
+            logger.exception(f"Error generating video frame: {e}")
             black_frame = av.VideoFrame.from_ndarray(
                 np.zeros((self.height, self.width, 3), dtype=np.uint8),
                 format='rgb24'
@@ -169,356 +111,120 @@ class WebRTCConnection:
         self.connection_id = connection_id
         self.pc = RTCPeerConnection()
         self.video_track = None
-        logger.info(f"[CONN] Initializing WebRTCConnection: {connection_id}, pc_id={id(self.pc)}")
         self._setup_connection()
 
     def _setup_connection(self):
-        """Set up connection handlers (track will be added after remote description)."""
-        logger.info(f"[CONN] Setting up connection handlers for {self.connection_id}")
-        # Don't add track yet - wait until we see the offer
-        # Handle connection state changes
+        """Set up connection handlers."""
         self.pc.on("connectionstatechange", self._on_connection_state_change)
-        logger.info(f"[CONN] Registered connectionstatechange handler for {self.connection_id}")
-        
-        # Handle ICE candidates from server
         self.pc.on("icecandidate", self._on_ice_candidate)
-        logger.info(f"[CONN] Registered icecandidate handler for {self.connection_id}")
     
     async def _add_video_track(self):
         """Add video track after remote description is set."""
-        logger.info(f"[CONN] _add_video_track() called for {self.connection_id}")
-        
-        # Log all transceivers before adding track
-        all_transceivers = list(self.pc.getTransceivers())
-        logger.info(f"[CONN] Current transceivers count: {len(all_transceivers)}")
-        for idx, transceiver in enumerate(all_transceivers):
-            logger.info(f"[CONN] Transceiver {idx}: kind={transceiver.kind}, direction={transceiver.direction}, "
-                       f"sender={transceiver.sender is not None}, receiver={transceiver.receiver is not None}, "
-                       f"sender_track={transceiver.sender.track if transceiver.sender else None}, "
-                       f"receiver_track={transceiver.receiver.track if transceiver.receiver else None}")
-        
         if self.video_track is None:
             self.video_track = CanvasVideoTrack()
-            logger.info(f"[CONN] Created video track: {self.video_track}, track_id={id(self.video_track)}")
             
-            # Check if offer has video transceiver
             video_transceiver = None
             for transceiver in self.pc.getTransceivers():
                 if transceiver.kind == "video":
                     video_transceiver = transceiver
-                    logger.info(f"[CONN] Found video transceiver: direction={transceiver.direction}, "
-                               f"sender={transceiver.sender is not None}, "
-                               f"sender_track={transceiver.sender.track if transceiver.sender else None}")
                     break
             
             if video_transceiver:
-                # Offer includes video - replace the client's dummy track with ours
-                logger.info(f"[CONN] Current transceiver direction: {video_transceiver.direction}")
-                
-                # Set transceiver direction to sendrecv or sendonly to enable sending
-                # The direction needs to be set BEFORE replacing the track
                 if video_transceiver.direction == "recvonly":
-                    logger.info(f"[CONN] Changing transceiver direction from recvonly to sendrecv")
                     video_transceiver.direction = "sendrecv"
-                    logger.info(f"[CONN] Transceiver direction changed to: {video_transceiver.direction}")
                 
                 if video_transceiver.sender:
-                    old_track = video_transceiver.sender.track
-                    logger.info(f"[CONN] Replacing track on sender - Old track: {old_track}, New track: {self.video_track}")
                     video_transceiver.sender.replaceTrack(self.video_track)
-                    logger.info(f"[CONN] Track replaced successfully. New sender track: {video_transceiver.sender.track}")
-                    logger.info(f"[CONN] Transceiver direction after replace: {video_transceiver.direction}")
                 else:
-                    # No sender yet, add track which will create sender
-                    logger.info(f"[CONN] No sender found, adding track to create sender")
                     self.pc.addTrack(self.video_track)
-                    logger.info(f"[CONN] Track added via addTrack()")
-                
-                # Track will start automatically when added to peer connection
-                logger.info(f"[CONN] Video track added/replaced, should start automatically")
-                
-                # Start periodic frame generation immediately (don't wait for connected state)
-                logger.info(f"[CONN] Starting periodic frame generation immediately")
-                asyncio.create_task(self._periodic_frame_generation())
             else:
-                # Offer doesn't include video - add track which will create a transceiver
-                logger.info(f"[CONN] No video transceiver found, adding track to create new transceiver")
                 self.pc.addTrack(self.video_track)
-                logger.info(f"[CONN] Track added via addTrack() to create transceiver")
-                
-                # Start periodic frame generation immediately
-                logger.info(f"[CONN] Starting periodic frame generation immediately")
-                asyncio.create_task(self._periodic_frame_generation())
-        
-        # Log all transceivers after adding track
-        all_transceivers_after = list(self.pc.getTransceivers())
-        logger.info(f"[CONN] Transceivers after adding track: {len(all_transceivers_after)}")
-        for idx, transceiver in enumerate(all_transceivers_after):
-            logger.info(f"[CONN] Transceiver {idx} after: kind={transceiver.kind}, direction={transceiver.direction}, "
-                       f"sender={transceiver.sender is not None}, receiver={transceiver.receiver is not None}, "
-                       f"sender_track={transceiver.sender.track if transceiver.sender else None}, "
-                       f"sender_track_id={id(transceiver.sender.track) if transceiver.sender and transceiver.sender.track else None}, "
-                       f"receiver_track={transceiver.receiver.track if transceiver.receiver else None}")
     
     def _on_connection_state_change(self):
         """Handle connection state changes."""
         state = self.pc.connectionState
-        logger.info(f"[CONN] Connection state changed: {state} for {self.connection_id}, pc_id={id(self.pc)}")
-        
-        # Log ICE connection state as well
-        ice_state = getattr(self.pc, 'iceConnectionState', 'unknown')
-        logger.info(f"[CONN] ICE connection state: {ice_state} for {self.connection_id}")
+        logger.info(f"[CONN] Connection state changed: {state} for {self.connection_id}")
         
         if state == "connected":
             logger.info(f"[CONN] Connection established for {self.connection_id}")
-            # Connection established - verify track is ready
-            if self.video_track:
-                logger.info(f"[CONN] Video track exists: {self.video_track}, track_id={id(self.video_track)}")
-            else:
-                logger.warning(f"[CONN] WARNING: No video track found when connection established!")
-            
-            # Log all transceivers in detail
-            all_transceivers = list(self.pc.getTransceivers())
-            logger.info(f"[CONN] Total transceivers when connected: {len(all_transceivers)}")
-            for idx, transceiver in enumerate(all_transceivers):
-                logger.info(f"[CONN] Transceiver {idx} when connected: kind={transceiver.kind}, direction={transceiver.direction}, "
-                           f"sender={transceiver.sender is not None}, receiver={transceiver.receiver is not None}")
-                if transceiver.kind == "video":
-                    if transceiver.sender:
-                        sender_track = transceiver.sender.track
-                        logger.info(f"[CONN] Video sender track: {sender_track}, track_id={id(sender_track) if sender_track else None}, "
-                                   f"matches our track: {sender_track == self.video_track if sender_track else False}")
-                    if transceiver.receiver:
-                        receiver_track = transceiver.receiver.track
-                        logger.info(f"[CONN] Video receiver track: {receiver_track}, track_id={id(receiver_track) if receiver_track else None}")
-            
-            # Try to manually trigger a frame to test
-            if self.video_track:
-                logger.info(f"[CONN] Attempting to manually trigger frame generation test")
-                asyncio.create_task(self._test_frame_generation())
-                
-                # Also start a periodic frame generation task
-                logger.info(f"[CONN] Starting periodic frame generation task")
-                asyncio.create_task(self._periodic_frame_generation())
+            if not self.video_track:
+                logger.warning(f"[CONN] No video track found when connection established")
         elif state in ["failed", "closed", "disconnected"]:
             logger.warning(f"[CONN] Connection {state} for {self.connection_id}, cleaning up")
-            # Clean up connection
             asyncio.create_task(self._cleanup())
-    
-    async def _test_frame_generation(self):
-        """Test if frame generation works by manually calling recv once."""
-        try:
-            if self.video_track:
-                logger.info(f"[TEST] Testing frame generation by calling recv() manually on track_id={id(self.video_track)}")
-                frame = await self.video_track.recv()
-                logger.info(f"[TEST] Successfully generated test frame: pts={frame.pts}, time_base={frame.time_base}, "
-                           f"width={frame.width}, height={frame.height}, format={frame.format}")
-            else:
-                logger.error(f"[TEST] ERROR: No video track available for testing!")
-        except Exception as e:
-            logger.error(f"[TEST] Error testing frame generation: {e}")
-            import traceback
-            traceback.print_exc()
-    
-    async def _periodic_frame_generation(self):
-        """Periodically call recv() to generate frames."""
-        try:
-            if not self.video_track:
-                logger.error(f"[PERIODIC] No video track available")
-                return
-            
-            logger.info(f"[PERIODIC] Starting periodic frame generation for track_id={id(self.video_track)}, "
-                       f"current_connection_state={self.pc.connectionState}")
-            frame_count = 0
-            max_frames = 10000  # Increased limit
-            frame_interval = 1.0 / 30.0  # 30 FPS
-            last_state_log = 0
-            
-            while frame_count < max_frames:
-                # Check connection state
-                state = self.pc.connectionState
-                ice_state = getattr(self.pc, 'iceConnectionState', 'unknown')
-                
-                # Log state changes
-                if frame_count - last_state_log > 100:
-                    logger.info(f"[PERIODIC] Frame {frame_count}: connection_state={state}, ice_state={ice_state}")
-                    last_state_log = frame_count
-                
-                if state in ["closed", "failed", "disconnected"]:
-                    logger.info(f"[PERIODIC] Connection {state}, stopping frame generation")
-                    break
-                
-                try:
-                    # Call recv() to generate a frame - this is what aiortc will call automatically
-                    # We're just pre-generating frames so they're ready when connection is established
-                    frame = await self.video_track.recv()
-                    frame_count += 1
-                    
-                    # Only log first 10 frames and every 100 frames to reduce log spam
-                    if frame_count <= 10 or frame_count % 100 == 0:
-                        logger.info(f"[PERIODIC] Generated frame {frame_count}: pts={frame.pts}, "
-                                   f"width={frame.width}, height={frame.height}, "
-                                   f"connection_state={state}, ice_state={ice_state}")
-                    
-                    # Control frame rate (30 FPS)
-                    await asyncio.sleep(frame_interval)
-                    
-                except Exception as e:
-                    logger.error(f"[PERIODIC] Error generating frame {frame_count}: {e}")
-                    import traceback
-                    traceback.print_exc()
-                    await asyncio.sleep(0.1)
-                    
-            logger.info(f"[PERIODIC] Stopping periodic frame generation. Generated {frame_count} frames, "
-                       f"final_connection_state={self.pc.connectionState}, "
-                       f"final_ice_state={getattr(self.pc, 'iceConnectionState', 'unknown')}")
-        except Exception as e:
-            logger.error(f"[PERIODIC] Error in periodic frame generation: {e}")
-            import traceback
-            traceback.print_exc()
     
     def _on_ice_candidate(self, event):
         """Handle ICE candidate from server."""
         if event.candidate:
-            logger.info(f"ICE candidate generated for {self.connection_id}")
-            # ICE candidates are handled automatically by aiortc
+            logger.debug(f"ICE candidate generated for {self.connection_id}")
 
     async def _cleanup(self):
         """Clean up connection resources."""
         try:
-            logger.info(f"[CLEANUP] Starting cleanup for connection {self.connection_id}")
             if self.video_track:
                 try:
-                    # Check if stop method exists and is callable
                     if hasattr(self.video_track, 'stop') and callable(self.video_track.stop):
                         result = self.video_track.stop()
-                        # Only await if it's a coroutine
                         if asyncio.iscoroutine(result):
                             await result
-                    logger.info(f"[CLEANUP] Video track stopped for {self.connection_id}")
                 except Exception as e:
                     logger.error(f"[CLEANUP] Error stopping video track: {e}")
             
             if self.pc:
                 try:
                     await self.pc.close()
-                    logger.info(f"[CLEANUP] Peer connection closed for {self.connection_id}")
                 except Exception as e:
                     logger.error(f"[CLEANUP] Error closing peer connection: {e}")
             
             if self.connection_id in active_connections:
                 del active_connections[self.connection_id]
-                logger.info(f"[CLEANUP] Removed connection from active_connections: {self.connection_id}")
-            
-            logger.info(f"[CLEANUP] Cleanup completed for connection {self.connection_id}")
         except Exception as e:
-            logger.error(f"[CLEANUP] Error cleaning up connection: {e}")
-            import traceback
-            traceback.print_exc()
+            logger.exception(f"[CLEANUP] Error cleaning up connection: {e}")
 
     async def set_remote_description(self, sdp: str, type: str):
         """Set remote SDP description and add video track."""
         try:
-            logger.info(f"[SDP] Setting remote description: type={type}, sdp_length={len(sdp)}, connection_id={self.connection_id}")
-            
-            # Log transceivers before setting remote description
-            transceivers_before = list(self.pc.getTransceivers())
-            logger.info(f"[SDP] Transceivers before setRemoteDescription: {len(transceivers_before)}")
-            
             await self.pc.setRemoteDescription(
                 RTCSessionDescription(sdp=sdp, type=type)
             )
-            logger.info(f"[SDP] Remote description set successfully")
-            
-            # Log transceivers after setting remote description
-            transceivers_after = list(self.pc.getTransceivers())
-            logger.info(f"[SDP] Transceivers after setRemoteDescription: {len(transceivers_after)}")
-            for idx, transceiver in enumerate(transceivers_after):
-                logger.info(f"[SDP] Transceiver {idx}: kind={transceiver.kind}, direction={transceiver.direction}, "
-                           f"sender={transceiver.sender is not None}, receiver={transceiver.receiver is not None}")
-            
-            # Add video track AFTER setting remote description
             await self._add_video_track()
-            
-            # Log transceiver direction after adding track
-            for transceiver in self.pc.getTransceivers():
-                if transceiver.kind == "video":
-                    logger.info(f"[SDP] Video transceiver final state: direction={transceiver.direction}, "
-                               f"sender={transceiver.sender is not None}, "
-                               f"sender_track={transceiver.sender.track if transceiver.sender else None}, "
-                               f"sender_track_id={id(transceiver.sender.track) if transceiver.sender and transceiver.sender.track else None}")
         except Exception as e:
-            logger.error(f"[SDP] Error setting remote description: {e}")
-            import traceback
-            traceback.print_exc()
+            logger.exception(f"[SDP] Error setting remote description: {e}")
             raise
 
     async def create_answer(self) -> dict:
         """Create and return answer SDP."""
         try:
-            logger.info(f"[SDP] Creating answer for connection {self.connection_id}")
-            
-            # Log transceivers before creating answer
-            transceivers_before = list(self.pc.getTransceivers())
-            logger.info(f"[SDP] Transceivers before createAnswer: {len(transceivers_before)}")
-            for idx, transceiver in enumerate(transceivers_before):
+            for transceiver in self.pc.getTransceivers():
                 if transceiver.kind == "video":
-                    logger.info(f"[SDP] Video transceiver {idx} before answer: direction={transceiver.direction}, "
-                               f"sender_track={transceiver.sender.track if transceiver.sender else None}")
-                    
-                    # CRITICAL: Ensure transceiver direction allows sending
-                    # If direction is recvonly, change it to sendrecv to enable sending
                     if transceiver.direction == "recvonly":
-                        logger.warning(f"[SDP] WARNING: Transceiver direction is recvonly, changing to sendrecv to enable sending")
+                        logger.warning(f"[SDP] Transceiver direction is recvonly, changing to sendrecv")
                         transceiver.direction = "sendrecv"
-                        logger.info(f"[SDP] Transceiver direction changed to: {transceiver.direction}")
                     elif transceiver.direction == "inactive":
-                        logger.warning(f"[SDP] WARNING: Transceiver direction is inactive, changing to sendrecv")
+                        logger.warning(f"[SDP] Transceiver direction is inactive, changing to sendrecv")
                         transceiver.direction = "sendrecv"
-                        logger.info(f"[SDP] Transceiver direction changed to: {transceiver.direction}")
             
-            # Create answer after remote description is set
             answer = await self.pc.createAnswer()
-            logger.info(f"[SDP] Answer created, setting local description")
             await self.pc.setLocalDescription(answer)
-            logger.info(f"[SDP] Local description set")
             
-            # The answer is an RTCSessionDescription object
-            # Access type and sdp directly from the answer object
             answer_type = getattr(answer, 'type', None) or "answer"
             answer_sdp = getattr(answer, 'sdp', None) or ""
             
-            # If answer object doesn't have the properties, try localDescription
             if not answer_sdp and self.pc.localDescription:
                 answer_sdp = getattr(self.pc.localDescription, 'sdp', None) or ""
             
-            # Ensure type is always a valid string
             if not answer_type or answer_type is None:
                 answer_type = "answer"
             
-            # Ensure we have valid SDP
             if not answer_sdp:
                 raise ValueError("Failed to get SDP from answer")
-            
-            logger.info(f"[SDP] Created answer: type={answer_type}, sdp_length={len(answer_sdp)}")
-            
-            # Log transceivers after creating answer
-            transceivers_after = list(self.pc.getTransceivers())
-            logger.info(f"[SDP] Transceivers after createAnswer: {len(transceivers_after)}")
-            for idx, transceiver in enumerate(transceivers_after):
-                if transceiver.kind == "video":
-                    logger.info(f"[SDP] Video transceiver {idx} after answer: direction={transceiver.direction}, "
-                               f"sender_track={transceiver.sender.track if transceiver.sender else None}, "
-                               f"sender_track_id={id(transceiver.sender.track) if transceiver.sender and transceiver.sender.track else None}")
             
             return {
                 "sdp": answer_sdp,
                 "type": answer_type
             }
         except Exception as e:
-            logger.error(f"[SDP] Error creating answer: {e}")
-            import traceback
-            traceback.print_exc()
+            logger.exception(f"[SDP] Error creating answer: {e}")
             raise
 
     async def add_ice_candidate(self, candidate_data: dict):
@@ -528,9 +234,8 @@ class WebRTCConnection:
             # candidate (string), sdpMLineIndex, sdpMid
             # OR the candidate object itself with .candidate, .sdpMid, .sdpMLineIndex properties
             
-            # Get sdpMid and sdpMLineIndex from the top level first
-            sdp_mid = candidate_data.get("sdpMid") or candidate_data.get("sdpMid")
-            sdp_mline_index = candidate_data.get("sdpMLineIndex") or candidate_data.get("sdpMLineIndex")
+            sdp_mid = candidate_data.get("sdpMid")
+            sdp_mline_index = candidate_data.get("sdpMLineIndex")
             
             # Get candidate string - could be in "candidate" field or nested
             candidate_str = None
@@ -583,7 +288,7 @@ class WebRTCConnection:
                         sdpMid=sdp_mid
                     )
                     await self.pc.addIceCandidate(candidate)
-                    logger.info(f"[ICE] Added ICE candidate: {ip}:{port} ({typ}), sdpMid={sdp_mid}, sdpMLineIndex={sdp_mline_index}")
+                    logger.debug(f"[ICE] Added ICE candidate: {ip}:{port} ({typ})")
                 else:
                     logger.warning(f"[ICE] Could not parse candidate string: {candidate_str}")
             else:
@@ -604,11 +309,9 @@ class WebRTCConnection:
                     sdpMid=sdp_mid
                 )
                 await self.pc.addIceCandidate(candidate)
-                logger.info(f"[ICE] Added ICE candidate from fallback: sdpMid={sdp_mid}, sdpMLineIndex={sdp_mline_index}")
+                logger.debug(f"[ICE] Added ICE candidate from fallback")
         except Exception as e:
-            logger.error(f"[ICE] Error adding ICE candidate: {e}")
-            import traceback
-            traceback.print_exc()
+            logger.exception(f"[ICE] Error adding ICE candidate: {e}")
 
 
 @asynccontextmanager
@@ -801,9 +504,7 @@ async def handle_offer(request: Request):
         return answer
         
     except Exception as e:
-        logger.error(f"[API] Error handling offer: {e}")
-        import traceback
-        traceback.print_exc()
+        logger.exception(f"[API] Error handling offer: {e}")
         return {"error": str(e)}, 500
 
 
@@ -828,9 +529,7 @@ async def handle_ice(request: Request):
             return {"error": "Connection not found"}, 404
             
     except Exception as e:
-        logger.error(f"[API] Error handling ICE candidate: {e}")
-        import traceback
-        traceback.print_exc()
+        logger.exception(f"[API] Error handling ICE candidate: {e}")
         return {"error": str(e)}, 500
 
 
