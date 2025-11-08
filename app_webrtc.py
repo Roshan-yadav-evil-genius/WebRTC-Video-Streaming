@@ -9,7 +9,8 @@ import cv2
 import numpy as np
 from aiortc import RTCPeerConnection, RTCSessionDescription, RTCIceCandidate, VideoStreamTrack
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 # Set the event loop policy for Windows compatibility
 if sys.platform == "win32":
@@ -38,12 +39,10 @@ class CanvasVideoTrack(VideoStreamTrack):
         self.frame_count = 0
         self.last_frame_time = None
         self.frame_interval = 1.0 / self.fps
-        logger.info(f"CanvasVideoTrack initialized: {width}x{height} @ {fps}fps")
     
     async def stop(self):
         """Stop the track."""
         await super().stop()
-        logger.info(f"CanvasVideoTrack stopped")
 
     async def recv(self):
         """Generate next video frame with black canvas and frame number."""
@@ -60,7 +59,7 @@ class CanvasVideoTrack(VideoStreamTrack):
             font_thickness = 3
             text_color = (255, 255, 255)
             
-            (text_width, text_height), baseline = cv2.getTextSize(
+            (text_width, text_height), _ = cv2.getTextSize(
                 frame_text, font, font_scale, font_thickness
             )
             text_x = (self.width - text_width) // 2
@@ -93,7 +92,7 @@ class CanvasVideoTrack(VideoStreamTrack):
             return frame
             
         except Exception as e:
-            logger.exception(f"Error generating video frame: {e}")
+            logger.exception("Error generating video frame")
             black_frame = av.VideoFrame.from_ndarray(
                 np.zeros((self.height, self.width, 3), dtype=np.uint8),
                 format='rgb24'
@@ -155,31 +154,24 @@ class WebRTCConnection:
     
     def _on_ice_candidate(self, event):
         """Handle ICE candidate from server."""
-        if event.candidate:
-            logger.debug(f"ICE candidate generated for {self.connection_id}")
+        pass
 
     async def _cleanup(self):
         """Clean up connection resources."""
         try:
             if self.video_track:
-                try:
-                    if hasattr(self.video_track, 'stop') and callable(self.video_track.stop):
-                        result = self.video_track.stop()
-                        if asyncio.iscoroutine(result):
-                            await result
-                except Exception as e:
-                    logger.error(f"[CLEANUP] Error stopping video track: {e}")
+                if hasattr(self.video_track, 'stop') and callable(self.video_track.stop):
+                    result = self.video_track.stop()
+                    if asyncio.iscoroutine(result):
+                        await result
             
             if self.pc:
-                try:
-                    await self.pc.close()
-                except Exception as e:
-                    logger.error(f"[CLEANUP] Error closing peer connection: {e}")
+                await self.pc.close()
             
             if self.connection_id in active_connections:
                 del active_connections[self.connection_id]
         except Exception as e:
-            logger.exception(f"[CLEANUP] Error cleaning up connection: {e}")
+            logger.exception("[CLEANUP] Error cleaning up connection")
 
     async def set_remote_description(self, sdp: str, type: str):
         """Set remote SDP description and add video track."""
@@ -189,7 +181,7 @@ class WebRTCConnection:
             )
             await self._add_video_track()
         except Exception as e:
-            logger.exception(f"[SDP] Error setting remote description: {e}")
+            logger.exception("[SDP] Error setting remote description")
             raise
 
     async def create_answer(self) -> dict:
@@ -213,9 +205,6 @@ class WebRTCConnection:
             if not answer_sdp and self.pc.localDescription:
                 answer_sdp = getattr(self.pc.localDescription, 'sdp', None) or ""
             
-            if not answer_type or answer_type is None:
-                answer_type = "answer"
-            
             if not answer_sdp:
                 raise ValueError("Failed to get SDP from answer")
             
@@ -224,37 +213,28 @@ class WebRTCConnection:
                 "type": answer_type
             }
         except Exception as e:
-            logger.exception(f"[SDP] Error creating answer: {e}")
+            logger.exception("[SDP] Error creating answer")
             raise
 
     async def add_ice_candidate(self, candidate_data: dict):
         """Add ICE candidate from client."""
         try:
-            # Browser sends RTCIceCandidate object as dict with fields:
-            # candidate (string), sdpMLineIndex, sdpMid
-            # OR the candidate object itself with .candidate, .sdpMid, .sdpMLineIndex properties
-            
             sdp_mid = candidate_data.get("sdpMid")
             sdp_mline_index = candidate_data.get("sdpMLineIndex")
             
-            # Get candidate string - could be in "candidate" field or nested
             candidate_str = None
             if "candidate" in candidate_data:
                 candidate_obj = candidate_data.get("candidate")
                 if isinstance(candidate_obj, str):
                     candidate_str = candidate_obj
                 elif isinstance(candidate_obj, dict):
-                    # If candidate is a dict, extract string and properties
                     candidate_str = candidate_obj.get("candidate", "")
                     if not sdp_mid:
                         sdp_mid = candidate_obj.get("sdpMid")
                     if sdp_mline_index is None:
                         sdp_mline_index = candidate_obj.get("sdpMLineIndex")
             
-            # If we have a candidate string, parse it
             if candidate_str:
-                # Parse candidate string: "candidate:1989836338 1 udp 2113937151 793a8905-3fbc-41ca-a451-0f70479d11d1.local 53424 typ host generation 0 ufrag KJ8o network-cost 999"
-                # Format: candidate:foundation component protocol priority ip port typ type [additional fields]
                 parts = candidate_str.split()
                 if len(parts) >= 8 and parts[0].startswith("candidate:"):
                     foundation = parts[0].split(":")[1] if ":" in parts[0] else parts[1]
@@ -264,17 +244,15 @@ class WebRTCConnection:
                     ip = parts[4] if parts[0].startswith("candidate:") else parts[5]
                     port = int(parts[5] if parts[0].startswith("candidate:") else parts[6])
                     
-                    # Find "typ" keyword to get type
                     typ = "host"
                     for i, part in enumerate(parts):
                         if part == "typ" and i + 1 < len(parts):
                             typ = parts[i + 1]
                             break
                     
-                    # Ensure we have sdpMid or sdpMLineIndex
                     if not sdp_mid and sdp_mline_index is None:
                         logger.warning(f"[ICE] Missing sdpMid and sdpMLineIndex, using defaults")
-                        sdp_mline_index = 0  # Default to 0 if not provided
+                        sdp_mline_index = 0
                     
                     candidate = RTCIceCandidate(
                         component=component,
@@ -288,14 +266,12 @@ class WebRTCConnection:
                         sdpMid=sdp_mid
                     )
                     await self.pc.addIceCandidate(candidate)
-                    logger.debug(f"[ICE] Added ICE candidate: {ip}:{port} ({typ})")
                 else:
                     logger.warning(f"[ICE] Could not parse candidate string: {candidate_str}")
             else:
-                # Fallback: try to create from dict fields directly
                 if not sdp_mid and sdp_mline_index is None:
                     logger.warning(f"[ICE] Missing sdpMid and sdpMLineIndex, using defaults")
-                    sdp_mline_index = 0  # Default to 0 if not provided
+                    sdp_mline_index = 0
                 
                 candidate = RTCIceCandidate(
                     component=candidate_data.get("component", 1),
@@ -309,202 +285,59 @@ class WebRTCConnection:
                     sdpMid=sdp_mid
                 )
                 await self.pc.addIceCandidate(candidate)
-                logger.debug(f"[ICE] Added ICE candidate from fallback")
         except Exception as e:
-            logger.exception(f"[ICE] Error adding ICE candidate: {e}")
+            logger.exception("[ICE] Error adding ICE candidate")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Manage application lifespan events."""
-    # Startup
     logger.info("WebRTC server starting...")
     yield
-    # Shutdown
     logger.info("WebRTC server shutting down...")
-    # Clean up all connections
     for conn_id in list(active_connections.keys()):
         await active_connections[conn_id]._cleanup()
 
 
 app = FastAPI(title="WebRTC Video Streaming", version="1.0.0", lifespan=lifespan)
 
+app.mount("/static", StaticFiles(directory="static"), name="static")
+
 
 @app.get("/")
 async def get_index():
     """Serve the main control interface."""
-    html_content = """
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <title>WebRTC Video Streaming</title>
-        <style>
-            body { font-family: Arial, sans-serif; margin: 20px; background: #f5f5f5; }
-            #video { border: 2px solid #333; max-width: 100%; background: #000; display: block; margin: 20px auto; }
-            .controls { margin: 20px 0; text-align: center; }
-            button { padding: 12px 24px; margin: 5px; font-size: 16px; cursor: pointer; }
-            #status { text-align: center; font-size: 18px; margin: 20px 0; }
-            h1 { text-align: center; color: #333; }
-        </style>
-    </head>
-    <body>
-        <h1>WebRTC Video Streaming Test</h1>
-        <div class="controls">
-            <button onclick="connect()">Connect</button>
-            <button onclick="disconnect()">Disconnect</button>
-        </div>
-        <video id="video" autoplay playsinline width="400" height="400"></video>
-        <div id="status">Not connected</div>
-        
-        <script>
-            let pc = null;
-            const video = document.getElementById('video');
-            const status = document.getElementById('status');
-            const connectionId = 'conn_' + Date.now();
-            
-            async function connect() {
-                try {
-                    status.textContent = 'Connecting...';
-                    
-                    // Create peer connection
-                    pc = new RTCPeerConnection({
-                        iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
-                    });
-                    
-                    // Handle incoming video track
-                    pc.ontrack = (event) => {
-                        video.srcObject = event.streams[0];
-                        status.textContent = 'Connected - Video streaming';
-                        console.log('Video track received');
-                    };
-                    
-                    // Handle ICE candidates
-                    pc.onicecandidate = async (event) => {
-                        if (event.candidate) {
-                            // Send candidate with all properties
-                            await fetch('/webrtc/ice', {
-                                method: 'POST',
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({
-                                    connection_id: connectionId,
-                                    candidate: event.candidate.candidate,
-                                    sdpMid: event.candidate.sdpMid,
-                                    sdpMLineIndex: event.candidate.sdpMLineIndex
-                                })
-                            });
-                        }
-                    };
-                    
-                    // Create offer with video transceiver
-                    // Add a dummy video track to ensure offer includes video
-                    const canvas = document.createElement('canvas');
-                    canvas.width = 1;
-                    canvas.height = 1;
-                    const stream = canvas.captureStream(30);
-                    const videoTrack = stream.getVideoTracks()[0];
-                    pc.addTrack(videoTrack);
-                    
-                    // Create offer
-                    const offer = await pc.createOffer();
-                    await pc.setLocalDescription(offer);
-                    
-                    // Send offer to server
-                    const response = await fetch('/webrtc/offer', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            connection_id: connectionId,
-                            sdp: offer.sdp,
-                            type: offer.type
-                        })
-                    });
-                    
-                    const answer = await response.json();
-                    
-                    // Validate answer before using it
-                    if (!answer || !answer.type || !answer.sdp) {
-                        throw new Error('Invalid answer received from server');
-                    }
-                    
-                    // Ensure type is a valid string
-                    if (answer.type === null || answer.type === undefined) {
-                        answer.type = 'answer';
-                    }
-                    
-                    await pc.setRemoteDescription(new RTCSessionDescription(answer));
-                    
-                    status.textContent = 'Connected - Streaming video';
-                    
-                } catch (error) {
-                    status.textContent = 'Error: ' + error.message;
-                    console.error(error);
-                }
-            }
-            
-            function disconnect() {
-                if (pc) {
-                    pc.close();
-                    pc = null;
-                }
-                if (video.srcObject) {
-                    video.srcObject.getTracks().forEach(track => track.stop());
-                    video.srcObject = null;
-                }
-                status.textContent = 'Disconnected';
-            }
-        </script>
-    </body>
-    </html>
-    """
-    return HTMLResponse(content=html_content)
-
-
-@app.get("/webrtc/health")
-async def health_check():
-    """Health check endpoint."""
-    return {"status": "healthy", "connections": len(active_connections)}
+    return FileResponse("index.html")
 
 
 @app.post("/webrtc/offer")
 async def handle_offer(request: Request):
     """Handle WebRTC offer from client."""
     try:
-        logger.info(f"[API] Received offer request")
         data = await request.json()
         connection_id = data.get("connection_id", f"conn_{len(active_connections)}")
         sdp = data.get("sdp")
         sdp_type = data.get("type")
         
-        logger.info(f"[API] Offer data: connection_id={connection_id}, type={sdp_type}, sdp_length={len(sdp) if sdp else 0}")
-        
         if not sdp or not sdp_type:
-            logger.error(f"[API] Missing sdp or type in offer request")
+            logger.error("[API] Missing sdp or type in offer request")
             return {"error": "Missing sdp or type"}, 400
         
-        # Create or get existing connection
         if connection_id not in active_connections:
             active_connections[connection_id] = WebRTCConnection(connection_id)
-            logger.info(f"[API] Created new WebRTC connection: {connection_id}, total_connections={len(active_connections)}")
-        else:
-            logger.info(f"[API] Using existing connection: {connection_id}")
         
         connection = active_connections[connection_id]
-        
-        # Set remote description and create answer
-        logger.info(f"[API] Processing offer for connection {connection_id}")
         await connection.set_remote_description(sdp, sdp_type)
         answer = await connection.create_answer()
         
-        # Validate answer before returning
         if not answer or not answer.get("sdp") or not answer.get("type"):
-            logger.error(f"[API] Invalid answer created: {answer}")
+            logger.error("[API] Invalid answer created")
             return {"error": "Failed to create valid answer"}, 500
         
-        logger.info(f"[API] Successfully created answer for connection {connection_id}, answer_type={answer.get('type')}, answer_sdp_length={len(answer.get('sdp', ''))}")
         return answer
         
     except Exception as e:
-        logger.exception(f"[API] Error handling offer: {e}")
+        logger.exception("[API] Error handling offer")
         return {"error": str(e)}, 500
 
 
@@ -520,16 +353,14 @@ async def handle_ice(request: Request):
             return {"error": "Missing connection_id or candidate"}, 400
         
         if connection_id in active_connections:
-            # Pass the entire data dict which contains candidate, sdpMid, sdpMLineIndex
             await active_connections[connection_id].add_ice_candidate(data)
-            logger.info(f"[API] Added ICE candidate for connection {connection_id}")
             return {"status": "ok"}
         else:
             logger.error(f"[API] Connection not found: {connection_id}")
             return {"error": "Connection not found"}, 404
             
     except Exception as e:
-        logger.exception(f"[API] Error handling ICE candidate: {e}")
+        logger.exception("[API] Error handling ICE candidate")
         return {"error": str(e)}, 500
 
 

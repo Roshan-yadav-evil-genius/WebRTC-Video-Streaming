@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>WebRTC Video Streaming</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 20px; background: #f5f5f5; }
+        #video { border: 2px solid #333; max-width: 100%; background: #000; display: block; margin: 20px auto; }
+        .controls { margin: 20px 0; text-align: center; }
+        button { padding: 12px 24px; margin: 5px; font-size: 16px; cursor: pointer; }
+        #status { text-align: center; font-size: 18px; margin: 20px 0; }
+        h1 { text-align: center; color: #333; }
+    </style>
+</head>
+<body>
+    <h1>WebRTC Video Streaming Test</h1>
+    <div class="controls">
+        <button onclick="connect()">Connect</button>
+        <button onclick="disconnect()">Disconnect</button>
+    </div>
+    <video id="video" autoplay playsinline width="400" height="400"></video>
+    <div id="status">Not connected</div>
+    
+    <script src="/static/app.js"></script>
+</body>
+</html>
+
