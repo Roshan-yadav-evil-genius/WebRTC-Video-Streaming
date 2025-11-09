@@ -31,8 +31,9 @@ active_connections = {}
 class CanvasVideoTrack(VideoStreamTrack):
     """Video track that streams a black canvas with frame number painted at center."""
 
-    def __init__(self, width: int = 400, height: int = 400, fps: int = 30):
+    def __init__(self, connection, width: int = 400, height: int = 400, fps: int = 30):
         super().__init__()
+        self.connection = connection
         self.width = width
         self.height = height
         self.fps = fps
@@ -76,6 +77,30 @@ class CanvasVideoTrack(VideoStreamTrack):
                 cv2.LINE_AA
             )
             
+            # Display input events below frame count
+            if self.connection and self.connection.input_events:
+                input_font = cv2.FONT_HERSHEY_SIMPLEX
+                input_font_scale = 0.5
+                input_font_thickness = 1
+                input_text_color = (0, 255, 255)  # Cyan
+                input_y_offset = text_y + 40
+                
+                for idx, event in enumerate(self.connection.input_events[-3:]):  # Show last 3 events
+                    event_text = self._format_input_event(event)
+                    input_y = input_y_offset + (idx * 25)
+                    
+                    if input_y < self.height - 20:
+                        cv2.putText(
+                            canvas,
+                            event_text,
+                            (10, input_y),
+                            input_font,
+                            input_font_scale,
+                            input_text_color,
+                            input_font_thickness,
+                            cv2.LINE_AA
+                        )
+            
             canvas_rgb = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB)
             frame = av.VideoFrame.from_ndarray(canvas_rgb, format='rgb24')
             frame.pts = self.frame_count
@@ -101,6 +126,25 @@ class CanvasVideoTrack(VideoStreamTrack):
             black_frame.time_base = Fraction(1, self.fps)
             self.frame_count += 1
             return black_frame
+    
+    def _format_input_event(self, event: dict) -> str:
+        """Format input event for display."""
+        event_type = event.get("type", "")
+        details = event.get("details", {})
+        
+        if event_type == "click":
+            button = details.get("button", "unknown")
+            x = details.get("x", 0)
+            y = details.get("y", 0)
+            return f"Input: {button.capitalize()} Click ({x}, {y})"
+        elif event_type == "wheel":
+            direction = details.get("direction", "unknown")
+            return f"Input: Wheel {direction.capitalize()}"
+        elif event_type == "key":
+            key = details.get("key", "unknown")
+            return f"Input: Key '{key}'"
+        else:
+            return f"Input: {event_type}"
 
 
 class WebRTCConnection:
@@ -110,6 +154,7 @@ class WebRTCConnection:
         self.connection_id = connection_id
         self.pc = RTCPeerConnection()
         self.video_track = None
+        self.input_events = []
         self._setup_connection()
 
     def _setup_connection(self):
@@ -120,7 +165,7 @@ class WebRTCConnection:
     async def _add_video_track(self):
         """Add video track after remote description is set."""
         if self.video_track is None:
-            self.video_track = CanvasVideoTrack()
+            self.video_track = CanvasVideoTrack(self)
             
             video_transceiver = None
             for transceiver in self.pc.getTransceivers():
@@ -215,6 +260,17 @@ class WebRTCConnection:
         except Exception as e:
             logger.exception("[SDP] Error creating answer")
             raise
+
+    def add_input_event(self, event_type: str, details: dict):
+        """Add input event to the list (keep last 5 events)."""
+        event = {
+            "type": event_type,
+            "details": details,
+            "timestamp": asyncio.get_event_loop().time()
+        }
+        self.input_events.append(event)
+        if len(self.input_events) > 5:
+            self.input_events.pop(0)
 
     async def add_ice_candidate(self, candidate_data: dict):
         """Add ICE candidate from client."""
@@ -361,6 +417,30 @@ async def handle_ice(request: Request):
             
     except Exception as e:
         logger.exception("[API] Error handling ICE candidate")
+        return {"error": str(e)}, 500
+
+
+@app.post("/webrtc/input")
+async def handle_input(request: Request):
+    """Handle input events from client."""
+    try:
+        data = await request.json()
+        connection_id = data.get("connection_id")
+        event_type = data.get("event_type")
+        details = data.get("details", {})
+        
+        if not connection_id or not event_type:
+            return {"error": "Missing connection_id or event_type"}, 400
+        
+        if connection_id in active_connections:
+            active_connections[connection_id].add_input_event(event_type, details)
+            return {"status": "ok"}
+        else:
+            logger.error(f"[API] Connection not found: {connection_id}")
+            return {"error": "Connection not found"}, 404
+            
+    except Exception as e:
+        logger.exception("[API] Error handling input event")
         return {"error": str(e)}, 500
 
 

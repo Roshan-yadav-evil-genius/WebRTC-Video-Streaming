@@ -60,10 +60,89 @@ async function connect() {
         await pc.setRemoteDescription(new RTCSessionDescription(answer));
         status.textContent = 'Connected - Streaming video';
         
+        // Setup input event handlers after connection is established
+        setupInputHandlers();
+        
     } catch (error) {
         status.textContent = 'Error: ' + error.message;
         console.error(error);
     }
+}
+
+function sendInputEvent(event_type, details) {
+    fetch('/webrtc/input', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            connection_id: connectionId,
+            event_type: event_type,
+            details: details
+        })
+    }).catch(error => {
+        console.error('Error sending input event:', error);
+    });
+}
+
+function setupInputHandlers() {
+    // Mouse click handler (left click)
+    video.addEventListener('click', (event) => {
+        const rect = video.getBoundingClientRect();
+        const x = Math.round(event.clientX - rect.left);
+        const y = Math.round(event.clientY - rect.top);
+        sendInputEvent('click', {
+            button: 'left',
+            x: x,
+            y: y
+        });
+    });
+    
+    // Right click handler
+    video.addEventListener('contextmenu', (event) => {
+        event.preventDefault();
+        const rect = video.getBoundingClientRect();
+        const x = Math.round(event.clientX - rect.left);
+        const y = Math.round(event.clientY - rect.top);
+        sendInputEvent('click', {
+            button: 'right',
+            x: x,
+            y: y
+        });
+    });
+    
+    // Middle click handler
+    video.addEventListener('auxclick', (event) => {
+        if (event.button === 1) {
+            const rect = video.getBoundingClientRect();
+            const x = Math.round(event.clientX - rect.left);
+            const y = Math.round(event.clientY - rect.top);
+            sendInputEvent('click', {
+                button: 'middle',
+                x: x,
+                y: y
+            });
+        }
+    });
+    
+    // Wheel handler
+    video.addEventListener('wheel', (event) => {
+        event.preventDefault();
+        const direction = event.deltaY > 0 ? 'down' : 'up';
+        sendInputEvent('wheel', {
+            direction: direction,
+            deltaY: event.deltaY
+        });
+    });
+    
+    // Keyboard handler
+    document.addEventListener('keydown', (event) => {
+        // Only capture if video is focused or if it's a visible key
+        if (document.activeElement === video || !event.ctrlKey && !event.altKey && !event.metaKey) {
+            sendInputEvent('key', {
+                key: event.key,
+                code: event.code
+            });
+        }
+    });
 }
 
 function disconnect() {
