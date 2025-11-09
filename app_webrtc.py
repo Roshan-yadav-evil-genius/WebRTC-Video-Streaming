@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import sys
 from contextlib import asynccontextmanager
@@ -154,6 +155,7 @@ class WebRTCConnection:
         self.connection_id = connection_id
         self.pc = RTCPeerConnection()
         self.video_track = None
+        self.data_channel = None
         self.input_events = []
         self._setup_connection()
 
@@ -161,6 +163,7 @@ class WebRTCConnection:
         """Set up connection handlers."""
         self.pc.on("connectionstatechange", self._on_connection_state_change)
         self.pc.on("icecandidate", self._on_ice_candidate)
+        self.pc.on("datachannel", self._on_data_channel)
     
     async def _add_video_track(self):
         """Add video track after remote description is set."""
@@ -201,9 +204,42 @@ class WebRTCConnection:
         """Handle ICE candidate from server."""
         pass
 
+    def _on_data_channel(self, channel):
+        """Handle data channel creation from client."""
+        self.data_channel = channel
+        channel.on("message", self._on_data_channel_message)
+        channel.on("close", self._on_data_channel_close)
+        logger.info(f"[DC] Data channel opened: {channel.label} for {self.connection_id}")
+
+    def _on_data_channel_message(self, message):
+        """Handle message from data channel."""
+        try:
+            # In aiortc, message is the data directly (string or bytes)
+            if isinstance(message, bytes):
+                message_data = message.decode('utf-8')
+            else:
+                message_data = str(message)
+            data = json.loads(message_data)
+            event_type = data.get("event_type")
+            details = data.get("details", {})
+            self.add_input_event(event_type, details)
+        except Exception as e:
+            logger.exception("[DC] Error handling data channel message")
+
+    def _on_data_channel_close(self):
+        """Handle data channel close."""
+        logger.info(f"[DC] Data channel closed for {self.connection_id}")
+        self.data_channel = None
+
     async def _cleanup(self):
         """Clean up connection resources."""
         try:
+            if self.data_channel:
+                try:
+                    self.data_channel.close()
+                except Exception as e:
+                    logger.error(f"[CLEANUP] Error closing data channel: {e}")
+            
             if self.video_track:
                 if hasattr(self.video_track, 'stop') and callable(self.video_track.stop):
                     result = self.video_track.stop()
@@ -417,30 +453,6 @@ async def handle_ice(request: Request):
             
     except Exception as e:
         logger.exception("[API] Error handling ICE candidate")
-        return {"error": str(e)}, 500
-
-
-@app.post("/webrtc/input")
-async def handle_input(request: Request):
-    """Handle input events from client."""
-    try:
-        data = await request.json()
-        connection_id = data.get("connection_id")
-        event_type = data.get("event_type")
-        details = data.get("details", {})
-        
-        if not connection_id or not event_type:
-            return {"error": "Missing connection_id or event_type"}, 400
-        
-        if connection_id in active_connections:
-            active_connections[connection_id].add_input_event(event_type, details)
-            return {"status": "ok"}
-        else:
-            logger.error(f"[API] Connection not found: {connection_id}")
-            return {"error": "Connection not found"}, 404
-            
-    except Exception as e:
-        logger.exception("[API] Error handling input event")
         return {"error": str(e)}, 500
 
 

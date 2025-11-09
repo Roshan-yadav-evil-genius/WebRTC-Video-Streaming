@@ -1,4 +1,5 @@
 let pc = null;
+let dataChannel = null;
 const video = document.getElementById('video');
 const status = document.getElementById('status');
 const connectionId = 'conn_' + Date.now();
@@ -31,6 +32,26 @@ async function connect() {
             }
         };
         
+        // Create data channel before creating offer
+        dataChannel = pc.createDataChannel("input", {
+            ordered: true
+        });
+        
+        dataChannel.onopen = () => {
+            console.log('Data channel opened');
+            status.textContent = 'Connected - Video streaming (Data channel ready)';
+            // Setup input event handlers after data channel opens
+            setupInputHandlers();
+        };
+        
+        dataChannel.onclose = () => {
+            console.log('Data channel closed');
+        };
+        
+        dataChannel.onerror = (error) => {
+            console.error('Data channel error:', error);
+        };
+        
         const canvas = document.createElement('canvas');
         canvas.width = 1;
         canvas.height = 1;
@@ -58,10 +79,7 @@ async function connect() {
         }
         
         await pc.setRemoteDescription(new RTCSessionDescription(answer));
-        status.textContent = 'Connected - Streaming video';
-        
-        // Setup input event handlers after connection is established
-        setupInputHandlers();
+        status.textContent = 'Connected - Waiting for data channel...';
         
     } catch (error) {
         status.textContent = 'Error: ' + error.message;
@@ -70,17 +88,18 @@ async function connect() {
 }
 
 function sendInputEvent(event_type, details) {
-    fetch('/webrtc/input', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-            connection_id: connectionId,
-            event_type: event_type,
-            details: details
-        })
-    }).catch(error => {
-        console.error('Error sending input event:', error);
-    });
+    if (dataChannel && dataChannel.readyState === 'open') {
+        try {
+            dataChannel.send(JSON.stringify({
+                event_type: event_type,
+                details: details
+            }));
+        } catch (error) {
+            console.error('Error sending input event via data channel:', error);
+        }
+    } else {
+        console.warn('Data channel not open, cannot send input event');
+    }
 }
 
 function setupInputHandlers() {
@@ -146,6 +165,10 @@ function setupInputHandlers() {
 }
 
 function disconnect() {
+    if (dataChannel) {
+        dataChannel.close();
+        dataChannel = null;
+    }
     if (pc) {
         pc.close();
         pc = null;
