@@ -8,7 +8,7 @@ from fractions import Fraction
 import av
 import cv2
 import numpy as np
-from aiortc import RTCPeerConnection, RTCSessionDescription, RTCIceCandidate, VideoStreamTrack
+from aiortc import RTCPeerConnection, RTCSessionDescription, RTCIceCandidate, VideoStreamTrack, RTCConfiguration, RTCIceServer
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -29,6 +29,93 @@ logger = logging.getLogger(__name__)
 active_connections = {}
 
 
+# Get WSL host IP for ICE candidate configuration
+def get_wsl_host_ip():
+    """Get the IP address that Windows host uses to reach WSL."""
+    try:
+        # Method 1: Read from /etc/resolv.conf
+        with open('/etc/resolv.conf', 'r') as f:
+            for line in f:
+                if line.startswith('nameserver'):
+                    return line.split()[1]
+    except:
+        pass
+    
+    try:
+        # Method 2: Get default gateway
+        import subprocess
+        result = subprocess.run(['ip', 'route', 'show', 'default'], 
+                               capture_output=True, text=True)
+        if result.returncode == 0:
+            parts = result.stdout.strip().split()
+            if 'via' in parts:
+                idx = parts.index('via')
+                if idx + 1 < len(parts):
+                    return parts[idx + 1]
+    except:
+        pass
+    
+    return None
+
+def get_wsl_ip():
+    """Get the actual WSL IP address that host can use to access WSL."""
+    try:
+        import subprocess
+        result = subprocess.run(['hostname', '-I'], 
+                               capture_output=True, text=True)
+        if result.returncode == 0:
+            # Get first IP address (usually the main interface)
+            ips = result.stdout.strip().split()
+            if ips:
+                # Filter out Docker/VPN IPs, prefer 172.x.x.x range (WSL2 default)
+                for ip in ips:
+                    if ip.startswith('172.') or ip.startswith('192.168.'):
+                        return ip
+                # Return first IP if no match
+                return ips[0]
+    except:
+        pass
+    return None
+
+# Store WSL host IP (gateway IP that WSL uses to reach Windows)
+WSL_HOST_IP = get_wsl_host_ip()
+# Store WSL IP (IP that Windows can use to reach WSL)
+WSL_IP = get_wsl_ip()
+
+if WSL_HOST_IP:
+    logger.info(f"[CONFIG] WSL Host IP (gateway): {WSL_HOST_IP}")
+if WSL_IP:
+    logger.info(f"[CONFIG] WSL IP (accessible from host): {WSL_IP}")
+    logger.info(f"[CONFIG] Access server from host browser at: http://{WSL_IP}:8002")
+
+# Get external IP for TURN server
+def get_external_ip():
+    """Get external IP address for TURN server."""
+    try:
+        import subprocess
+        result = subprocess.run(['curl', '-s', 'https://api.ipify.org'], 
+                               capture_output=True, text=True, timeout=5)
+        if result.returncode == 0:
+            return result.stdout.strip()
+    except:
+        pass
+    # Fallback to WSL IP if external IP fetch fails
+    return WSL_IP or "127.0.0.1"
+
+# TURN server configuration (coturn)
+TURN_EXTERNAL_IP = get_external_ip()
+TURN_USERNAME = "webrtc"
+TURN_PASSWORD = "webrtc123"
+TURN_PORT = 3478
+TURN_TLS_PORT = 5349
+
+if TURN_EXTERNAL_IP:
+    logger.info(f"[CONFIG] TURN Server External IP: {TURN_EXTERNAL_IP}")
+    logger.info(f"[CONFIG] TURN Server URLs:")
+    logger.info(f"[CONFIG]   - turn:{TURN_EXTERNAL_IP}:{TURN_PORT}")
+    logger.info(f"[CONFIG]   - turns:{TURN_EXTERNAL_IP}:{TURN_TLS_PORT}")
+
+
 class CanvasVideoTrack(VideoStreamTrack):
     """Video track that streams a black canvas with frame number painted at center."""
 
@@ -44,7 +131,16 @@ class CanvasVideoTrack(VideoStreamTrack):
     
     async def stop(self):
         """Stop the track."""
-        await super().stop()
+        # Handle platform differences - parent stop() may return None on Linux
+        try:
+            parent_stop = super().stop
+            if parent_stop and callable(parent_stop):
+                result = parent_stop()
+                if result is not None and asyncio.iscoroutine(result):
+                    await result
+        except (AttributeError, TypeError):
+            # Parent doesn't have stop() or it's not callable - that's fine
+            pass
 
     async def recv(self):
         """Generate next video frame with black canvas and frame number."""
@@ -153,7 +249,30 @@ class WebRTCConnection:
 
     def __init__(self, connection_id: str):
         self.connection_id = connection_id
-        self.pc = RTCPeerConnection()
+        
+        # Configure ICE servers with TURN
+        ice_servers = []
+        if TURN_EXTERNAL_IP:
+            # Add TURN server (UDP)
+            ice_servers.append(
+                RTCIceServer(
+                    urls=[f"turn:{TURN_EXTERNAL_IP}:{TURN_PORT}"],
+                    username=TURN_USERNAME,
+                    credential=TURN_PASSWORD
+                )
+            )
+            # Add TURN server (TLS/TCP)
+            ice_servers.append(
+                RTCIceServer(
+                    urls=[f"turns:{TURN_EXTERNAL_IP}:{TURN_TLS_PORT}"],
+                    username=TURN_USERNAME,
+                    credential=TURN_PASSWORD
+                )
+            )
+        
+        # Create RTCPeerConnection with TURN configuration
+        config = RTCConfiguration(iceServers=ice_servers)
+        self.pc = RTCPeerConnection(configuration=config)
         self.video_track = None
         self.data_channel = None
         self.input_events = []
@@ -198,11 +317,34 @@ class WebRTCConnection:
                 logger.warning(f"[CONN] No video track found when connection established")
         elif state in ["failed", "closed", "disconnected"]:
             logger.warning(f"[CONN] Connection {state} for {self.connection_id}, cleaning up")
+            if state == "failed":
+                logger.error(f"[CONN] Connection failed - possible causes:")
+                logger.error(f"[CONN]   1. Firewall blocking UDP/TCP ports")
+                logger.error(f"[CONN]   2. NAT traversal issues (use TURN server)")
+                logger.error(f"[CONN]   3. Network unreachable (Docker/VPN IPs)")
+                if WSL_IP:
+                    logger.error(f"[CONN]   Try accessing server at: http://{WSL_IP}:8002")
             asyncio.create_task(self._cleanup())
     
     def _on_ice_candidate(self, event):
         """Handle ICE candidate from server."""
-        pass
+        if event.candidate:
+            candidate_str = str(event.candidate)
+            # Log ICE candidates for debugging with more details
+            candidate_type = getattr(event.candidate, 'type', 'unknown')
+            candidate_ip = getattr(event.candidate, 'address', 'unknown')
+            candidate_port = getattr(event.candidate, 'port', 'unknown')
+            logger.info(f"[ICE] Server candidate: type={candidate_type}, ip={candidate_ip}, port={candidate_port}")
+            
+            # Warn about potentially unreachable candidates
+            if candidate_ip.startswith('172.17.') or candidate_ip.startswith('172.28.'):
+                logger.warning(f"[ICE] Docker network candidate may not be reachable: {candidate_ip}")
+            elif candidate_ip.startswith('10.255.'):
+                logger.warning(f"[ICE] VPN network candidate may not be reachable: {candidate_ip}")
+            
+            # Log if using WSL host IP
+            if WSL_HOST_IP and WSL_HOST_IP in candidate_str:
+                logger.info(f"[ICE] Using WSL host IP candidate: {candidate_str}")
 
     def _on_data_channel(self, channel):
         """Handle data channel creation from client."""
@@ -402,6 +544,18 @@ async def get_index():
     return FileResponse("index.html")
 
 
+@app.get("/webrtc/turn-config")
+async def get_turn_config():
+    """Get TURN server configuration for client."""
+    return {
+        "turnServerIp": TURN_EXTERNAL_IP or WSL_IP or "127.0.0.1",
+        "turnUsername": TURN_USERNAME,
+        "turnPassword": TURN_PASSWORD,
+        "turnPort": TURN_PORT,
+        "turnTlsPort": TURN_TLS_PORT
+    }
+
+
 @app.post("/webrtc/offer")
 async def handle_offer(request: Request):
     """Handle WebRTC offer from client."""
@@ -460,4 +614,4 @@ if __name__ == "__main__":
     import uvicorn
     # Use app object directly when running as script (reload disabled)
     # For reload, run: uvicorn app_webrtc:app --host 127.0.0.1 --port 8002 --reload
-    uvicorn.run(app, host="127.0.0.1", port=8002, reload=False)
+    uvicorn.run(app, host="0.0.0.0", port=8002)

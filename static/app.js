@@ -8,8 +8,41 @@ async function connect() {
     try {
         status.textContent = 'Connecting...';
         
+        // Get TURN server configuration from server
+        let turnConfig;
+        try {
+            const configResponse = await fetch('/webrtc/turn-config');
+            turnConfig = await configResponse.json();
+        } catch (error) {
+            console.warn('Failed to get TURN config from server, using defaults:', error);
+            // Fallback to using hostname
+            turnConfig = {
+                turnServerIp: window.location.hostname,
+                turnUsername: 'webrtc',
+                turnPassword: 'webrtc123',
+                turnPort: 3478,
+                turnTlsPort: 5349
+            };
+        }
+        
         pc = new RTCPeerConnection({
-            iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
+            iceServers: [
+                // STUN server (optional, for NAT discovery)
+                { urls: 'stun:stun.l.google.com:19302' },
+                // TURN server (UDP)
+                { 
+                    urls: `turn:${turnConfig.turnServerIp}:${turnConfig.turnPort}`,
+                    username: turnConfig.turnUsername,
+                    credential: turnConfig.turnPassword
+                },
+                // TURN server (TLS/TCP)
+                { 
+                    urls: `turns:${turnConfig.turnServerIp}:${turnConfig.turnTlsPort}`,
+                    username: turnConfig.turnUsername,
+                    credential: turnConfig.turnPassword
+                }
+            ],
+            iceCandidatePoolSize: 0
         });
         
         pc.ontrack = (event) => {
@@ -17,8 +50,33 @@ async function connect() {
             status.textContent = 'Connected - Video streaming';
         };
         
+        // Log connection state changes for debugging
+        pc.onconnectionstatechange = () => {
+            console.log('Connection state:', pc.connectionState);
+            if (pc.connectionState === 'failed') {
+                status.textContent = 'Connection failed - Check console for details';
+            }
+        };
+        
+        // Log ICE connection state changes
+        pc.oniceconnectionstatechange = () => {
+            console.log('ICE connection state:', pc.iceConnectionState);
+        };
+        
         pc.onicecandidate = async (event) => {
             if (event.candidate) {
+                // Log candidate for debugging
+                console.log('ICE candidate:', event.candidate);
+                
+                // Filter out candidates that might not be reachable
+                // Prefer host candidates, then srflx (server reflexive), then relay
+                const candidate = event.candidate.candidate;
+                const candidateType = event.candidate.type;
+                
+                // Log candidate type for debugging
+                console.log(`Candidate type: ${candidateType}, IP: ${event.candidate.address}`);
+                
+                // Send all candidates to server (server will handle filtering if needed)
                 await fetch('/webrtc/ice', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -29,6 +87,8 @@ async function connect() {
                         sdpMLineIndex: event.candidate.sdpMLineIndex
                     })
                 });
+            } else {
+                console.log('ICE gathering complete');
             }
         };
         
