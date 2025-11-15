@@ -1,4 +1,4 @@
 pkill -f "uvicorn app:app" || true
 uvicorn app:app --port 8001 --reload
 
-uvicorn app_webrtc:app --host 127.0.0.1 --port 8002 --reload
+uvicorn app_webrtc:app --host 0.0.0.0 --port 8000 --reload
